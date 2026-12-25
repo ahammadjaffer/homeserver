@@ -492,12 +492,63 @@ def drive_view(request):
 
 # --- FOLDER CONTENTS API ---
 
+def _serialize_media_file(request, mf):
+    return {
+        'id': mf.id,
+        'filename': mf.filename,
+        'file_size': mf.file_size,
+        'mime_type': mf.mime_type,
+        'icon_type': get_file_icon(mf.mime_type),
+        'thumbnail_url': build_thumb_url(request, mf),
+        'preview_url': build_preview_url(request, mf),
+        'stream_url': f'/stream/{mf.id}/',
+        'created_at': mf.created_at.isoformat(),
+    }
+
+
+def _paginate_files(request, files_qs, default_page_size=60, max_page_size=200):
+    """
+    Applies optional ?search=, ?page=, and ?page_size= query params to a MediaFile queryset.
+    Returns (page_files, pagination_meta, search_query).
+    """
+    search = request.GET.get('search', '').strip()
+    if search:
+        files_qs = files_qs.filter(filename__icontains=search)
+
+    try:
+        page = max(1, int(request.GET.get('page', 1)))
+    except (TypeError, ValueError):
+        page = 1
+
+    try:
+        page_size = int(request.GET.get('page_size', default_page_size))
+    except (TypeError, ValueError):
+        page_size = default_page_size
+    page_size = max(1, min(page_size, max_page_size))
+
+    total_count = files_qs.count()
+    start = (page - 1) * page_size
+    end = start + page_size
+    page_files = list(files_qs[start:end])
+    has_more = end < total_count
+
+    meta = {
+        'page': page,
+        'page_size': page_size,
+        'total_count': total_count,
+        'has_more': has_more,
+        'next_page': page + 1 if has_more else None,
+        'search': search,
+    }
+    return page_files, meta, search
+
+
 @login_required
 @require_http_methods(["GET"])
 def get_folder_contents(request, folder_id=None):
     """
-    Returns subfolders and files for a given folder (or root if folder_id is None).
-    This is the core API powering folder navigation in the drive UI.
+    Returns subfolders and paginated files for a given folder (or root if folder_id is None).
+    Supports ?page=<n>&page_size=<n>&search=<q>.
     """
     folder = None
     if folder_id:
@@ -516,15 +567,19 @@ def get_folder_contents(request, folder_id=None):
             node = node.parent
         breadcrumbs += reversed(chain)
 
-    # Subfolders in this directory
-    subfolders = Folder.objects.filter(
-        owner=request.user, parent=folder
-    ).annotate(file_count=Count('files')).order_by('name')
-
-    # Files in this directory
-    files = MediaFile.objects.filter(
+    # Paginate & filter files in this directory
+    files_qs = MediaFile.objects.filter(
         owner=request.user, folder=folder
     ).order_by('-created_at')
+    page_files, meta, search = _paginate_files(request, files_qs)
+
+    # Subfolders in this directory (always returned in full, filtered when searching)
+    subfolders = Folder.objects.filter(
+        owner=request.user, parent=folder
+    )
+    if search:
+        subfolders = subfolders.filter(name__icontains=search)
+    subfolders = subfolders.annotate(file_count=Count('files')).order_by('name')
 
     return JsonResponse({
         'success': True,
@@ -540,20 +595,8 @@ def get_folder_contents(request, folder_id=None):
             }
             for f in subfolders
         ],
-        'files': [
-            {
-                'id': mf.id,
-                'filename': mf.filename,
-                'file_size': mf.file_size,
-                'mime_type': mf.mime_type,
-                'icon_type': get_file_icon(mf.mime_type),
-                'thumbnail_url': build_thumb_url(request, mf),
-                'preview_url': build_preview_url(request, mf),
-                'stream_url': f'/stream/{mf.id}/',
-                'created_at': mf.created_at.isoformat(),
-            }
-            for mf in files
-        ],
+        'files': [_serialize_media_file(request, mf) for mf in page_files],
+        **meta,
     })
 
 
@@ -1003,7 +1046,8 @@ def get_shared_drive_users(request):
 @require_http_methods(["GET"])
 def get_shared_drive_user_contents(request, user_id):
     """
-    Returns root-level folders and files shared by a specific user with request.user.
+    Returns root-level folders and paginated files shared by a specific user with request.user.
+    Supports ?page=<n>&page_size=<n>&search=<q>.
     """
     from django.contrib.auth import get_user_model
     UserModel = get_user_model()
@@ -1013,15 +1057,19 @@ def get_shared_drive_user_contents(request, user_id):
     except UserModel.DoesNotExist:
         return JsonResponse({'error': 'User not found.'}, status=404)
 
-    shared_folders = Folder.objects.filter(
-        owner=sharer,
-        shared_users=request.user
-    ).exclude(share_mode='private').annotate(file_count=Count('files')).order_by('name')
-
-    shared_files = MediaFile.objects.filter(
+    shared_files_qs = MediaFile.objects.filter(
         owner=sharer,
         shared_users=request.user
     ).exclude(share_mode='private').order_by('-created_at')
+    page_files, meta, search = _paginate_files(request, shared_files_qs)
+
+    shared_folders = Folder.objects.filter(
+        owner=sharer,
+        shared_users=request.user
+    ).exclude(share_mode='private')
+    if search:
+        shared_folders = shared_folders.filter(name__icontains=search)
+    shared_folders = shared_folders.annotate(file_count=Count('files')).order_by('name')
 
     breadcrumbs = [
         {'id': None, 'name': 'Shared Drive', 'type': 'shared_root'},
@@ -1043,20 +1091,8 @@ def get_shared_drive_user_contents(request, user_id):
             }
             for f in shared_folders
         ],
-        'files': [
-            {
-                'id': mf.id,
-                'filename': mf.filename,
-                'file_size': mf.file_size,
-                'mime_type': mf.mime_type,
-                'icon_type': get_file_icon(mf.mime_type),
-                'thumbnail_url': build_thumb_url(request, mf),
-                'preview_url': build_preview_url(request, mf),
-                'stream_url': f'/stream/{mf.id}/',
-                'created_at': mf.created_at.isoformat(),
-            }
-            for mf in shared_files
-        ]
+        'files': [_serialize_media_file(request, mf) for mf in page_files],
+        **meta,
     })
 
 
@@ -1064,8 +1100,9 @@ def get_shared_drive_user_contents(request, user_id):
 @require_http_methods(["GET"])
 def get_shared_drive_folder_contents(request, folder_id):
     """
-    Returns contents of a shared folder (or subfolder) navigated from Shared Drive.
+    Returns subfolders and paginated files of a shared folder navigated from Shared Drive.
     Strictly verifies that request.user has access to this folder.
+    Supports ?page=<n>&page_size=<n>&search=<q>.
     """
     try:
         target_folder = Folder.objects.select_related('owner').get(id=folder_id)
@@ -1091,8 +1128,13 @@ def get_shared_drive_folder_contents(request, folder_id):
         {'id': sharer.id, 'name': sharer.username, 'type': 'shared_user'},
     ] + list(reversed(chain))
 
-    subfolders = Folder.objects.filter(parent=target_folder).annotate(file_count=Count('files')).order_by('name')
-    files = MediaFile.objects.filter(folder=target_folder).order_by('-created_at')
+    files_qs = MediaFile.objects.filter(folder=target_folder).order_by('-created_at')
+    page_files, meta, search = _paginate_files(request, files_qs)
+
+    subfolders = Folder.objects.filter(parent=target_folder)
+    if search:
+        subfolders = subfolders.filter(name__icontains=search)
+    subfolders = subfolders.annotate(file_count=Count('files')).order_by('name')
 
     return JsonResponse({
         'success': True,
@@ -1109,18 +1151,6 @@ def get_shared_drive_folder_contents(request, folder_id):
             }
             for f in subfolders
         ],
-        'files': [
-            {
-                'id': mf.id,
-                'filename': mf.filename,
-                'file_size': mf.file_size,
-                'mime_type': mf.mime_type,
-                'icon_type': get_file_icon(mf.mime_type),
-                'thumbnail_url': build_thumb_url(request, mf),
-                'preview_url': build_preview_url(request, mf),
-                'stream_url': f'/stream/{mf.id}/',
-                'created_at': mf.created_at.isoformat(),
-            }
-            for mf in files
-        ]
+        'files': [_serialize_media_file(request, mf) for mf in page_files],
+        **meta,
     })

@@ -8,9 +8,9 @@ server {
     # Allow up to 10 GB file uploads (matches Waitress DATA_UPLOAD_MAX_MEMORY_SIZE)
     client_max_body_size 10G;
 
-    # Serve static files (CSS, JS, Images) directly with Nginx
+    # Serve collected static files (CSS, JS, Images) directly with Nginx
     location /static/ {
-        alias /absolute/path/to/homeserver/serverapp/static/;
+        alias /absolute/path/to/homeserver/staticfiles/;
         expires 30d;
         add_header Cache-Control "public, no-transform";
     }
@@ -27,16 +27,22 @@ server {
         sendfile on;
         tcp_nopush on;
         tcp_nodelay on;
-        aio threads;
+        # Uncomment on Linux if supported (not supported on Windows Nginx):
+        # aio threads;
     }
 
-    # Proxy standard application requests to Waitress WSGI server running on port 8000
+    # Proxy standard application requests and WebDAV to Waitress WSGI server running on port 8000
     location / {
         proxy_pass http://127.0.0.1:8000;
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Destination $http_destination;
+
+        # Streaming & WebDAV upload optimizations
+        proxy_request_buffering off;
+        proxy_buffering off;
 
         # Upload & streaming timeouts
         proxy_read_timeout 600s;

@@ -168,6 +168,12 @@ HUEY = {
 
 USE_X_FORWARDED_HOST = True
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+CSRF_TRUSTED_ORIGINS = [
+    "https://nitrostream.online",
+    "https://www.nitrostream.online",
+    "http://192.168.1.13",
+    "http://localhost",
+]
 
 # Authentication Redirect Settings
 LOGIN_URL = 'login'

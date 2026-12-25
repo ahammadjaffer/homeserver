@@ -21,11 +21,66 @@ const State = {
   completedUploads: 0,
   lightboxIndex: -1,
   lightboxList: [],
+  currentPage: 1,
+  hasMore: false,
+  isLoadingMore: false,
+  totalFilesCount: 0,
+  activeRequestId: 0,
 };
 
 const MAX_CONCURRENT = 3;
+const PAGE_SIZE = 60;
+let _infiniteScrollObserver = null;
 
 // ─── UTILITIES ──────────────────────────────────────────────────────────────
+function debounce(fn, delay = 300) {
+  let timer = null;
+  return function (...args) {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn.apply(this, args), delay);
+  };
+}
+
+function createElementFromHtml(html) {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html.trim();
+  return tpl.content.firstChild;
+}
+
+function resetSearchInput() {
+  State.searchQuery = '';
+  const inp = document.querySelector('.topbar-search input');
+  if (inp) inp.value = '';
+}
+
+function buildPagedUrl(baseUrl, page = 1) {
+  const params = new URLSearchParams({
+    page: String(page),
+    page_size: String(PAGE_SIZE),
+  });
+  const q = State.searchQuery.trim();
+  if (q) params.set('search', q);
+  return `${baseUrl}?${params.toString()}`;
+}
+
+function currentContentsBaseUrl() {
+  if (State.currentSection === 'shared_user_contents' && State.sharedUserId != null) {
+    return `/api/shared-with-me/users/${State.sharedUserId}/contents/`;
+  }
+  if (State.currentSection === 'shared_folder_contents' && State.currentFolderId != null) {
+    return `/api/shared-with-me/folders/${State.currentFolderId}/contents/`;
+  }
+  return State.currentFolderId == null
+    ? '/api/folders/contents/'
+    : `/api/folders/${State.currentFolderId}/contents/`;
+}
+
+function disconnectInfiniteScroll() {
+  if (_infiniteScrollObserver) {
+    _infiniteScrollObserver.disconnect();
+    _infiniteScrollObserver = null;
+  }
+}
 function csrfToken() {
   return window.CSRF_TOKEN || document.querySelector('[name=csrfmiddlewaretoken]')?.value || '';
 }
@@ -82,6 +137,7 @@ function fileIconSvg(iconType, cssClass = '') {
 
 // ─── NAVIGATION SWITCHING (MY DRIVE / SHARED DRIVE) ─────────────────────────
 async function switchToMyDrive() {
+  resetSearchInput();
   State.currentSection = 'my_drive';
   document.getElementById('nav-my-drive')?.classList.add('active');
   document.getElementById('nav-shared-drive')?.classList.remove('active');
@@ -108,34 +164,58 @@ function closeSidebar() {
 }
 
 // ─── LOAD FOLDER CONTENTS ───────────────────────────────────────────────────
-async function loadFolder(folderId) {
+async function loadFolder(folderId, opts = {}) {
   closeSidebar();
+  const isNewFolder = State.currentSection !== 'my_drive' || State.currentFolderId !== folderId;
+  if (isNewFolder && !opts.preserveSearch) {
+    resetSearchInput();
+  }
+
   State.currentSection = 'my_drive';
+  State.currentFolderId = folderId;
+  State.currentPage = 1;
+  State.hasMore = false;
+  State.isLoadingMore = false;
   document.getElementById('nav-my-drive')?.classList.add('active');
   document.getElementById('nav-shared-drive')?.classList.remove('active');
 
-  const url = folderId == null
+  const baseUrl = folderId == null
     ? '/api/folders/contents/'
     : `/api/folders/${folderId}/contents/`;
 
-  const data = await apiGet(url);
+  const requestId = ++State.activeRequestId;
+  disconnectInfiniteScroll();
+
+  const data = await apiGet(buildPagedUrl(baseUrl, 1));
+  if (requestId !== State.activeRequestId) return;
   if (!data.success) { toast('Failed to load folder', 'error'); return; }
 
-  State.currentFolderId = folderId;
   State.breadcrumbs = data.breadcrumbs;
-  State.folders = data.folders;
-  State.files = data.files;
+  State.folders = data.folders || [];
+  State.files = data.files || [];
+  State.currentPage = data.page || 1;
+  State.hasMore = Boolean(data.has_more);
+  State.totalFilesCount = typeof data.total_count === 'number' ? data.total_count : State.files.length;
 
   renderBreadcrumbs();
   renderContents();
   renderSidebarTree();
   updateToolbarCount();
+
+  if (!opts.preserveScroll) {
+    const area = document.getElementById('files-area');
+    if (area) area.scrollTop = 0;
+  }
 }
 
 // ─── LOAD SHARED DRIVE (SHARED WITH ME) ─────────────────────────────────────
 async function loadSharedUsers() {
   closeSidebar();
+  resetSearchInput();
+  disconnectInfiniteScroll();
+  const requestId = ++State.activeRequestId;
   const data = await apiGet('/api/shared-with-me/users/');
+  if (requestId !== State.activeRequestId) return;
   if (!data.success) { toast('Failed to load shared drives', 'error'); return; }
 
   State.currentSection = 'shared_users';
@@ -146,6 +226,10 @@ async function loadSharedUsers() {
   State.breadcrumbs = [{ id: null, name: 'Shared Drive', type: 'shared_root' }];
   State.folders = [];
   State.files = [];
+  State.currentPage = 1;
+  State.hasMore = false;
+  State.isLoadingMore = false;
+  State.totalFilesCount = 0;
 
   renderBreadcrumbs();
   renderSharedUsers();
@@ -202,38 +286,80 @@ function renderSharedUsers() {
   area.innerHTML = html;
 }
 
-async function loadSharedUserContents(userId, username) {
+async function loadSharedUserContents(userId, username, opts = {}) {
   closeSidebar();
-  const data = await apiGet(`/api/shared-with-me/users/${userId}/contents/`);
-  if (!data.success) { toast('Failed to load shared contents', 'error'); return; }
+  const isNewTarget = State.currentSection !== 'shared_user_contents' || State.sharedUserId !== userId;
+  if (isNewTarget && !opts.preserveSearch) {
+    resetSearchInput();
+  }
 
   State.currentSection = 'shared_user_contents';
   State.sharedUserId = userId;
   State.sharedUserName = username;
   State.currentFolderId = null;
+  State.currentPage = 1;
+  State.hasMore = false;
+  State.isLoadingMore = false;
+
+  const requestId = ++State.activeRequestId;
+  disconnectInfiniteScroll();
+
+  const data = await apiGet(buildPagedUrl(`/api/shared-with-me/users/${userId}/contents/`, 1));
+  if (requestId !== State.activeRequestId) return;
+  if (!data.success) { toast('Failed to load shared contents', 'error'); return; }
+
   State.breadcrumbs = data.breadcrumbs;
-  State.folders = data.folders;
-  State.files = data.files;
+  State.folders = data.folders || [];
+  State.files = data.files || [];
+  State.currentPage = data.page || 1;
+  State.hasMore = Boolean(data.has_more);
+  State.totalFilesCount = typeof data.total_count === 'number' ? data.total_count : State.files.length;
 
   renderBreadcrumbs();
   renderContents();
   updateToolbarCount();
+
+  if (!opts.preserveScroll) {
+    const area = document.getElementById('files-area');
+    if (area) area.scrollTop = 0;
+  }
 }
 
-async function loadSharedFolderContents(folderId) {
+async function loadSharedFolderContents(folderId, opts = {}) {
   closeSidebar();
-  const data = await apiGet(`/api/shared-with-me/folders/${folderId}/contents/`);
-  if (!data.success) { toast('Failed to load shared folder', 'error'); return; }
+  const isNewFolder = State.currentSection !== 'shared_folder_contents' || State.currentFolderId !== folderId;
+  if (isNewFolder && !opts.preserveSearch) {
+    resetSearchInput();
+  }
 
   State.currentSection = 'shared_folder_contents';
   State.currentFolderId = folderId;
+  State.currentPage = 1;
+  State.hasMore = false;
+  State.isLoadingMore = false;
+
+  const requestId = ++State.activeRequestId;
+  disconnectInfiniteScroll();
+
+  const data = await apiGet(buildPagedUrl(`/api/shared-with-me/folders/${folderId}/contents/`, 1));
+  if (requestId !== State.activeRequestId) return;
+  if (!data.success) { toast('Failed to load shared folder', 'error'); return; }
+
   State.breadcrumbs = data.breadcrumbs;
-  State.folders = data.folders;
-  State.files = data.files;
+  State.folders = data.folders || [];
+  State.files = data.files || [];
+  State.currentPage = data.page || 1;
+  State.hasMore = Boolean(data.has_more);
+  State.totalFilesCount = typeof data.total_count === 'number' ? data.total_count : State.files.length;
 
   renderBreadcrumbs();
   renderContents();
   updateToolbarCount();
+
+  if (!opts.preserveScroll) {
+    const area = document.getElementById('files-area');
+    if (area) area.scrollTop = 0;
+  }
 }
 
 // ─── RENDER BREADCRUMBS ──────────────────────────────────────────────────────
@@ -260,9 +386,29 @@ function renderBreadcrumbs() {
   }).join('');
 }
 
-// ─── RENDER FILE GRID / LIST ─────────────────────────────────────────────────
+// ─── RENDER FILE GRID / LIST (DOCUMENTFRAGMENT + INFINITE SCROLL) ───────────
+function getSkeletonHtml() {
+  if (State.viewMode === 'grid') {
+    const cards = Array.from({ length: 6 }, () => `
+      <div class="loading-skeleton skeleton-card">
+        <div class="skeleton-thumb"></div>
+        <div class="skeleton-info">
+          <div class="skeleton-line"></div>
+          <div class="skeleton-line short"></div>
+        </div>
+      </div>`).join('');
+    return `<div class="skeleton-grid">${cards}</div>`;
+  }
+  const rows = Array.from({ length: 4 }, () => `
+    <div class="loading-skeleton skeleton-row">
+      <div class="skeleton-line"></div>
+    </div>`).join('');
+  return `<div class="skeleton-list">${rows}</div>`;
+}
+
 function renderContents() {
   if (State.currentSection === 'shared_users') {
+    disconnectInfiniteScroll();
     renderSharedUsers();
     return;
   }
@@ -270,50 +416,169 @@ function renderContents() {
   const area = document.getElementById('files-area');
   if (!area) return;
 
-  const q = State.searchQuery.toLowerCase();
-  const filteredFolders = State.folders.filter(f => f.name.toLowerCase().includes(q));
-  const filteredFiles   = State.files.filter(f => f.filename.toLowerCase().includes(q));
+  disconnectInfiniteScroll();
 
-  if (filteredFolders.length === 0 && filteredFiles.length === 0) {
-    const emptyMsg = State.searchQuery
+  const folders = State.folders;
+  const files = State.files;
+
+  if (folders.length === 0 && files.length === 0) {
+    const emptyMsg = State.searchQuery.trim()
       ? 'No results found.'
       : (State.currentSection.startsWith('shared_')
           ? 'No files or folders shared in this location.'
           : 'This folder is empty. Upload files or create a folder to get started.');
-    area.innerHTML = `<div class="empty-state">
+    const emptyNode = createElementFromHtml(`<div class="empty-state">
       <svg viewBox="0 0 24 24"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>
       <p>${emptyMsg}</p>
-    </div>`;
+    </div>`);
+    area.replaceChildren(emptyNode);
     return;
   }
 
-  let html = '';
+  const frag = document.createDocumentFragment();
 
   if (State.viewMode === 'grid') {
-    if (filteredFolders.length) {
-      html += `<div class="section-heading">Folders</div><div class="file-grid">`;
-      filteredFolders.forEach(f => { html += renderFolderCard(f); });
-      html += `</div>`;
+    if (folders.length) {
+      frag.appendChild(createElementFromHtml('<div class="section-heading">Folders</div>'));
+      const folderGrid = document.createElement('div');
+      folderGrid.className = 'file-grid';
+      const folderFrag = document.createDocumentFragment();
+      folders.forEach(f => folderFrag.appendChild(createElementFromHtml(renderFolderCard(f))));
+      folderGrid.appendChild(folderFrag);
+      frag.appendChild(folderGrid);
     }
-    if (filteredFiles.length) {
-      html += `<div class="section-heading">Files</div><div class="file-grid">`;
-      filteredFiles.forEach(f => { html += renderFileCard(f); });
-      html += `</div>`;
+    if (files.length) {
+      frag.appendChild(createElementFromHtml('<div class="section-heading">Files</div>'));
+      const fileGrid = document.createElement('div');
+      fileGrid.className = 'file-grid';
+      fileGrid.id = 'files-items-container';
+      const fileFrag = document.createDocumentFragment();
+      files.forEach(f => fileFrag.appendChild(createElementFromHtml(renderFileCard(f))));
+      fileGrid.appendChild(fileFrag);
+      frag.appendChild(fileGrid);
     }
   } else {
     // List view — header row
-    html += `<div class="section-heading" style="display:flex;gap:8px;padding:8px 12px;margin-top:8px;">
+    frag.appendChild(createElementFromHtml(`<div class="section-heading" style="display:flex;gap:8px;padding:8px 12px;margin-top:8px;">
       <span style="flex:1">Name</span>
       <span style="width:80px;text-align:right">Size</span>
       <span style="width:120px;text-align:right">Modified</span>
       <span style="width:36px"></span>
-    </div><div class="file-list">`;
-    filteredFolders.forEach(f => { html += renderFolderListItem(f); });
-    filteredFiles.forEach(f => { html += renderFileListItem(f); });
-    html += `</div>`;
+    </div>`));
+    const listWrap = document.createElement('div');
+    listWrap.className = 'file-list';
+    listWrap.id = 'files-items-container';
+    const listFrag = document.createDocumentFragment();
+    folders.forEach(f => listFrag.appendChild(createElementFromHtml(renderFolderListItem(f))));
+    files.forEach(f => listFrag.appendChild(createElementFromHtml(renderFileListItem(f))));
+    listWrap.appendChild(listFrag);
+    frag.appendChild(listWrap);
   }
 
-  area.innerHTML = html;
+  if (State.hasMore) {
+    const sentinel = document.createElement('div');
+    sentinel.id = 'load-sentinel';
+    sentinel.className = 'load-sentinel';
+    frag.appendChild(sentinel);
+  }
+
+  area.replaceChildren(frag);
+
+  if (State.hasMore) {
+    setupInfiniteScroll();
+  }
+}
+
+function appendFiles(newFiles) {
+  if (!newFiles || !newFiles.length) return;
+  const container = document.getElementById('files-items-container');
+  if (!container) {
+    renderContents();
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  if (State.viewMode === 'grid') {
+    newFiles.forEach(f => frag.appendChild(createElementFromHtml(renderFileCard(f))));
+  } else {
+    newFiles.forEach(f => frag.appendChild(createElementFromHtml(renderFileListItem(f))));
+  }
+  container.appendChild(frag);
+}
+
+async function loadMoreFiles() {
+  if (!State.hasMore || State.isLoadingMore || State.currentSection === 'shared_users') return;
+
+  const requestId = State.activeRequestId;
+  const nextPage = State.currentPage + 1;
+  State.isLoadingMore = true;
+
+  const sentinel = document.getElementById('load-sentinel');
+  if (sentinel) sentinel.innerHTML = getSkeletonHtml();
+
+  try {
+    const data = await apiGet(buildPagedUrl(currentContentsBaseUrl(), nextPage));
+    if (requestId !== State.activeRequestId) return;
+    if (!data.success) {
+      toast('Failed to load more files', 'error');
+      return;
+    }
+
+    const existingIds = new Set(State.files.map(f => f.id));
+    const newFiles = (data.files || []).filter(f => !existingIds.has(f.id));
+    State.files = State.files.concat(newFiles);
+    State.currentPage = data.page || nextPage;
+    State.hasMore = Boolean(data.has_more);
+    if (typeof data.total_count === 'number') {
+      State.totalFilesCount = data.total_count;
+    }
+
+    appendFiles(newFiles);
+    updateToolbarCount();
+
+    const updatedSentinel = document.getElementById('load-sentinel');
+    if (updatedSentinel) {
+      if (State.hasMore) {
+        updatedSentinel.innerHTML = '';
+        if (_infiniteScrollObserver) {
+          _infiniteScrollObserver.unobserve(updatedSentinel);
+          _infiniteScrollObserver.observe(updatedSentinel);
+        }
+      } else {
+        disconnectInfiniteScroll();
+        updatedSentinel.remove();
+      }
+    }
+  } catch (err) {
+    if (requestId === State.activeRequestId) {
+      toast('Network error loading more files', 'error');
+    }
+  } finally {
+    if (requestId === State.activeRequestId) {
+      State.isLoadingMore = false;
+      const s = document.getElementById('load-sentinel');
+      if (s && State.hasMore) s.innerHTML = '';
+    }
+  }
+}
+
+function setupInfiniteScroll() {
+  disconnectInfiniteScroll();
+  const area = document.getElementById('files-area');
+  const sentinel = document.getElementById('load-sentinel');
+  if (!sentinel || !('IntersectionObserver' in window)) return;
+
+  _infiniteScrollObserver = new IntersectionObserver(entries => {
+    if (entries.some(entry => entry.isIntersecting)) {
+      loadMoreFiles();
+    }
+  }, {
+    root: area || null,
+    rootMargin: '400px 0px',
+    threshold: 0.01,
+  });
+
+  _infiniteScrollObserver.observe(sentinel);
 }
 
 function renderFolderCard(f) {
@@ -343,13 +608,13 @@ function renderFileCard(f) {
 
   let thumbInner = '';
   if (f.thumbnail_url) {
-    thumbInner += `<img class="thumb-img" src="${f.thumbnail_url}" alt="${escAttr(f.filename)}" loading="lazy">`;
+    thumbInner += `<img class="thumb-img" src="${f.thumbnail_url}" alt="${escAttr(f.filename)}" loading="lazy" decoding="async">`;
   } else {
     thumbInner += `<div class="file-icon-wrap">${fileIconSvg(f.icon_type)}<span>${ext}</span></div>`;
   }
 
   if (isVideo && hasPreview) {
-    thumbInner += `<img class="preview-img" alt="Preview" style="display:none;" loading="lazy">`;
+    thumbInner += `<img class="preview-img" alt="Preview" style="display:none;" loading="lazy" decoding="async">`;
   }
 
   const badgeIcon = isVideo ? `<svg class="badge-mini-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>` : '';
@@ -415,7 +680,8 @@ function updateToolbarCount() {
   if (State.currentSection === 'shared_users') {
     el.textContent = `${State.sharedUsers.length} user${State.sharedUsers.length !== 1 ? 's' : ''}`;
   } else {
-    el.textContent = `${State.folders.length} folder${State.folders.length !== 1 ? 's' : ''}, ${State.files.length} file${State.files.length !== 1 ? 's' : ''}`;
+    const fileCount = typeof State.totalFilesCount === 'number' ? State.totalFilesCount : State.files.length;
+    el.textContent = `${State.folders.length} folder${State.folders.length !== 1 ? 's' : ''}, ${fileCount.toLocaleString()} file${fileCount !== 1 ? 's' : ''}`;
   }
 }
 
@@ -1200,10 +1466,30 @@ function setView(mode) {
   renderContents();
 }
 
-// ─── SEARCH ──────────────────────────────────────────────────────────────────
+// ─── SEARCH (DEBOUNCED SERVER-SIDE) ─────────────────────────────────────────
+const _debouncedSearch = debounce(async () => {
+  if (State.currentSection === 'shared_users') {
+    renderSharedUsers();
+    return;
+  }
+  if (State.currentSection === 'shared_user_contents') {
+    await loadSharedUserContents(State.sharedUserId, State.sharedUserName, { preserveSearch: true });
+    return;
+  }
+  if (State.currentSection === 'shared_folder_contents') {
+    await loadSharedFolderContents(State.currentFolderId, { preserveSearch: true });
+    return;
+  }
+  await loadFolder(State.currentFolderId, { preserveSearch: true });
+}, 300);
+
 function onSearch(val) {
   State.searchQuery = val;
-  renderContents();
+  if (State.currentSection === 'shared_users') {
+    renderSharedUsers();
+    return;
+  }
+  _debouncedSearch();
 }
 
 // ─── DRAG AND DROP (whole window) ────────────────────────────────────────────
